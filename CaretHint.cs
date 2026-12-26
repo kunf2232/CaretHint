@@ -277,7 +277,23 @@ class Hint : Form {
         dc=CreateCompatibleDC(Z);old=SelectObject(dc,bitmap);
         elapsed.Restart();Frame();
         SetWindowPos(Handle,(IntPtr)(-1),0,0,0,0,19);
-        ShowWindow(Handle,8);anim.Start();
+        ShowWindow(Handle,8);AvoidSearchPanel();anim.Start();
+    }
+    [DllImport("user32")]static extern IntPtr GetWindow(IntPtr h,uint cmd);
+    void AvoidSearchPanel(){
+        var panel=GetForegroundWindow();
+        if(!SearchHost(panel))return;
+        NativeRect bounds;
+        if(!GetWindowRect(panel,out bounds) || !bounds.Area.IntersectsWith(new Rectangle(position,size)))return;
+        var prev=GetWindow(panel,3);
+        for(int i=0;prev!=Z && i<512;i++,prev=GetWindow(prev,3))if(prev==Handle)return;
+        var area=Screen.FromHandle(panel).WorkingArea;
+        var b=bounds.Area;
+        if(b.Top-size.Height>=area.Top)position.Y=b.Top-size.Height;
+        else if(b.Right+size.Width<=area.Right)position.X=b.Right;
+        else if(b.Left-size.Width>=area.Left)position.X=b.Left-size.Width;
+        else if(b.Bottom+size.Height<=area.Bottom)position.Y=b.Bottom;
+        Frame();
     }
     void Frame(){
         double ms=elapsed.Elapsed.TotalMilliseconds;
@@ -321,9 +337,140 @@ class Hint : Form {
         if(candidate!=mode){candidate=mode;return null;}
         last=mode;candidate=null;return caps?"⇪":mode;
     }
+    // Raw mouse button notifications only. Do not hook or consume foreground clicks.
+    [StructLayout(LayoutKind.Sequential)]
+    struct Device { public ushort page,usage; public uint flags; public IntPtr target; }
+    [StructLayout(LayoutKind.Explicit,Size=48)]
+    struct Input64 {
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(28)] public ushort buttons;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct CursorState {public int size,flags; public IntPtr cursor; public Point pt;}
+    [DllImport("user32")] static extern bool RegisterRawInputDevices(ref Device d,uint count,uint size);
+    [DllImport("user32")] static extern uint GetRawInputData(IntPtr h,uint cmd,out Input64 data,ref uint size,uint header);
+    [DllImport("user32")] static extern bool GetCursorInfo(ref CursorState state);
+    [DllImport("user32")] static extern int GetSystemMetrics(int index);
+    readonly Timer settle=new Timer{Interval=105};
+    Point click;
+    bool beam,enabled;
+    int sequence,checking,attempt;
+    string previousField;
+    IntPtr previousFocus;
+    void Listen(bool on){
+        var d=new Device{page=1,usage=2,flags=on?256u:1u,target=on?Handle:Z};
+        if(RegisterRawInputDevices(ref d,1,(uint)Marshal.SizeOf(d)))enabled=on;
+        ++sequence;settle.Stop();searchTimer.Stop();++searchId;previousField=null;
+    }
+    protected override void WndProc(ref Message m){
+        if(enabled && m.Msg==255){
+            Input64 input;uint size=48;
+            if(GetRawInputData(m.LParam,0x10000003,out input,ref size,24)==48 && input.type==0 &&
+              (input.buttons & (GetSystemMetrics(23)==0?1:4))!=0){
+                var state=new CursorState{size=Marshal.SizeOf(typeof(CursorState))};
+                if(GetCursorInfo(ref state))StartClick(state.pt,state.cursor==Cursors.IBeam.Handle);
+            }
+        }
+        base.WndProc(ref m);
+    }
+    void StartClick(Point pt,bool textCursor){
+        click=pt;beam=textCursor;attempt=0;++sequence;
+        settle.Stop();settle.Start();
+    }
+    static bool Inside(IntPtr w,Point pt){
+        NativeRect bounds;
+        return GetWindowRect(w,out bounds) && bounds.Area.Contains(pt);
+    }
+    static IUIAutomation clickAutomation;
+    static string Field(Point pt,bool ibeam){
+        try{
+            if(clickAutomation==null)clickAutomation=new CUIAutomation();
+            var e=clickAutomation.GetFocusedElement();
+            if(e==null || e.CurrentIsEnabled==0)return null;
+            var b=e.CurrentBoundingRectangle;
+            if(!Rectangle.FromLTRB(b.left,b.top,b.right,b.bottom).Contains(pt))return null;
+            int kind=e.CurrentControlType;
+            if(kind!=50004 && kind!=50030 && !(ibeam && e.GetCurrentPattern(10014)!=null))return null;
+            if(kind==50030 && !ibeam)return null;
+            var value=e.GetCurrentPattern(10002) as IUIAutomationValuePattern;
+            if(value!=null && value.CurrentIsReadOnly!=0)return null;
+            var id=e.GetRuntimeId();
+            return id!=null && id.Length>0?string.Join(".",id):b.left+","+b.top;
+        }catch(Exception){clickAutomation=null;return null;}
+    }
+    void FinishClick(Gui g,string key){
+        if(key==null){previousField=null;return;}
+        if(previousFocus==g.focus && previousField==key)return;
+        string label=Caps()?"⇪":Mode(g);
+        if(label==null){if(attempt<3)settle.Start();return;}
+        previousFocus=g.focus;previousField=key;
+        Notify(label,g);
+    }
+    void CheckClick(){
+        settle.Stop();++attempt;
+        Gui g=Current();
+        if(g.focus==Z || !Inside(g.active!=Z?g.active:g.focus,click)){previousField=null;return;}
+        var caret=Native(g);
+        if(Valid(caret) && Inside(g.caret,click) && (beam || Math.Abs(caret.Top-click.Y)<caret.Height+8)){
+            FinishClick(g,"native"+g.caret);return;
+        }
+        if(beam && Weixin(g.focus)){FinishClick(g,"chat");return;}
+        if(Interlocked.CompareExchange(ref checking,1,0)!=0){if(attempt<4)settle.Start();return;}
+        int token=sequence;var pt=click;bool text=beam;
+        var timer=Stopwatch.StartNew();
+        ThreadPool.QueueUserWorkItem(delegate{
+            try{
+                var key=Field(pt,text);
+                BeginInvoke((Action)delegate{
+                    if(token!=sequence || Current().focus!=g.focus || timer.ElapsedMilliseconds>650)return;
+                    if(key==null && text && attempt<2){settle.Start();return;}
+                    FinishClick(g,key!=null && g.focus==searchWindow?"search":key);
+                });
+            }catch(InvalidOperationException){}finally{Interlocked.Exchange(ref checking,0);}
+        });
+    }
+    // The taskbar button transfers focus to a different window. Wait for the
+    // SearchHost edit control instead of hit-testing the original click.
+    readonly Timer searchTimer=new Timer{Interval=125};
+    IntPtr searchWindow;
+    int searchPass,searchId;
+    static bool SearchHost(IntPtr w){
+        if(w==Z)return false;
+        try{
+            uint pid;WindowProcess(w,out pid);
+            using(var p=Process.GetProcessById((int)pid))
+                return p.ProcessName=="SearchHost" || p.ProcessName=="SearchApp";
+        }catch(Exception){return false;}
+    }
+    void SearchFocus(Gui g){
+        searchTimer.Stop();++searchId;searchPass=0;
+        searchWindow=enabled && SearchHost(g.focus)?g.focus:Z;
+        if(searchWindow!=Z)searchTimer.Start();
+    }
+    void CheckSearch(){
+        if(!enabled || Current().focus!=searchWindow || ++searchPass>8 || previousField!=null){
+            searchTimer.Stop();return;
+        }
+        if(Interlocked.CompareExchange(ref checking,1,0)!=0)return;
+        int id=searchId;
+        ThreadPool.QueueUserWorkItem(delegate{
+            try{
+                if(clickAutomation==null)clickAutomation=new CUIAutomation();
+                var e=clickAutomation.GetFocusedElement();
+                if(e==null || e.CurrentControlType!=50004 || e.CurrentHasKeyboardFocus==0)return;
+                if(e.CurrentAutomationId!="SearchTextBox" && e.CurrentClassName!="RichEditBox")return;
+                BeginInvoke((Action)delegate{
+                    var g=Current();
+                    if(id!=searchId || !enabled || previousField!=null || g.focus!=searchWindow || !searchTimer.Enabled)return;
+                    if(!Caps() && Mode(g)==null)return;
+                    searchTimer.Stop();FinishClick(g,"search");
+                });
+            }catch(Exception){clickAutomation=null;}finally{Interlocked.Exchange(ref checking,0);}
+        });
+    }
     void Sample(){
         var g=Current();
-        if(g.focus!=focus){age.Reset();if(shown)Clear();}
+        if(g.focus!=focus){previousField=null;SearchFocus(g);age.Reset();if(shown)Clear();}
         var r=Native(g);
         if(Valid(r))Remember(g,r);
         var label=Change(g.focus,Mode(g),Caps());
@@ -340,11 +487,19 @@ class Hint : Form {
         var hwnd=Handle;
         anim.Tick+=delegate{Frame();};
         deadline.Tick+=delegate{Fallback();};
-        poll.Tick+=delegate{Sample();};
+        searchTimer.Tick+=delegate{CheckSearch();};settle.Tick+=delegate{CheckClick();};poll.Tick+=delegate{Sample();};
     }
     void Run(){
         var menu=new ContextMenuStrip();
         menu.Items.Add("预览提示",null,delegate{Notify("中",Current());});
+        const string settings=@"HKEY_CURRENT_USER\Software\CaretHint";
+        Listen(!object.Equals(Registry.GetValue(settings,"ClickHint",1),0));
+        var clicks=menu.Items.Add("点入输入框时提示") as ToolStripMenuItem;
+        clicks.Checked=enabled;
+        clicks.Click+=delegate{Listen(!enabled);clicks.Checked=enabled;
+            try{Registry.SetValue(settings,"ClickHint",enabled?1:0);}
+            catch(Exception){MessageBox.Show("本次设置已生效，但无法保存到下次启动。","光标提示");}
+        };
         var startup=menu.Items.Add("登录时启动") as ToolStripMenuItem;
         startup.Checked=Startup();
         startup.Click+=delegate{
@@ -358,10 +513,10 @@ class Hint : Form {
         };
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出",null,delegate{Application.ExitThread();});
-        using(tray=new NotifyIcon{Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath),Text="光标提示 1.2 · 右键打开菜单",ContextMenuStrip=menu,Visible=true}){
+        using(tray=new NotifyIcon{Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath),Text="光标提示 1.3.1 · 右键打开菜单",ContextMenuStrip=menu,Visible=true}){
             tray.DoubleClick+=delegate{Notify("中",Current());};
             caps=Caps();Sample();poll.Start();Application.Run();
-            poll.Stop();deadline.Stop();Clear();tray.Visible=false;
+            Listen(false);poll.Stop();deadline.Stop();Clear();tray.Visible=false;
         }
         menu.Dispose();
     }
@@ -373,6 +528,3 @@ class Hint : Form {
         }
     }
 }
-
-
-
