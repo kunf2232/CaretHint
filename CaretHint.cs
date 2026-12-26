@@ -223,26 +223,64 @@ class Hint : Form {
         }catch(Exception){return false;}
     }
     bool chat;
+    const string wxSettings=@"HKEY_CURRENT_USER\Software\CaretHint";
+    readonly Timer calibrate=new Timer{Interval=5000};
+    [DllImport("user32")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
+    static Point savedStart;
+    static float Scale(IntPtr window){
+        uint dpi=GetDpiForWindow(window);
+        return dpi>0?dpi/96f:1f;
+    }
+    static void LoadStart(){
+        try{
+            var raw=Registry.GetValue(wxSettings,"WeixinStart",null) as string;
+            if(raw==null)return;
+            var parts=raw.Split(',');
+            int x,y;
+            if(parts.Length==2 && int.TryParse(parts[0],out x) && int.TryParse(parts[1],out y) &&
+                x>0 && x<10000 && y>0 && y<10000)savedStart=new Point(x,y);
+        }catch(Exception){}
+    }
+    static Rectangle StartAt(Rectangle area,float scale,Point offset){
+        int x=offset.IsEmpty?(int)Math.Min(area.Width*0.4,320*scale):(int)Math.Round(offset.X*scale);
+        int y=offset.IsEmpty?(int)Math.Min(area.Height*0.28,140*scale):(int)Math.Round(offset.Y*scale);
+        int half=Math.Max(1,(int)Math.Round(9*scale));
+        return new Rectangle(area.Left+Math.Max(0,Math.Min(area.Width-1,x)),
+            area.Bottom-Math.Min(area.Height-half,Math.Max(half,y))-half,1,2*half);
+    }
     static Rectangle FixedPoint(IntPtr window){
         NativeRect b;
-        var area=Screen.FromHandle(window).WorkingArea;
-        if(GetWindowRect(window,out b)){
-            var clip=Rectangle.Intersect(area,b.Area);
-            if(clip.Width>100 && clip.Height>90)area=clip;
+        if(!GetWindowRect(window,out b) || b.Area.Width<80 || b.Area.Height<70)return Rectangle.Empty;
+        return StartAt(b.Area,Scale(window),savedStart);
+    }
+    void SaveStart(){
+        calibrate.Stop();
+        var pt=Cursor.Position;
+        var w=GetAncestor(WindowFromPoint(pt),2);
+        NativeRect b;
+        if(w==Z || !Weixin(w) || !GetWindowRect(w,out b) || !b.Area.Contains(pt)){
+            tray.ShowBalloonTip(3000,"校准未保存","鼠标没有停在微信窗口内，原位置已保留。",ToolTipIcon.Info);return;
         }
-        uint x,y;
-        float scale=GetDpiForMonitor(MonitorFromPoint(new Point(area.Right-1,area.Bottom-1),2),0,out x,out y)==0?x/96f:1f;
-        return new Rectangle(area.Right-Math.Min(area.Width*3/4,(int)(95*scale)),
-            area.Bottom-Math.Min(area.Height/2,(int)(92*scale)),1,1);
+        float scale=Scale(w);
+        var offset=new Point((int)Math.Round((pt.X-b.left)/scale),(int)Math.Round((b.bottom-pt.Y)/scale));
+        if(offset.X<1 || offset.Y<1)return;
+        try{
+            Registry.SetValue(wxSettings,"WeixinStart",offset.X+","+offset.Y);
+            savedStart=offset;
+            Popup(Caps()?"⇪":(Mode(Current())??"中"),FixedPoint(w));
+        }catch(Exception){tray.ShowBalloonTip(3000,"光标提示","未能保存校准位置。",ToolTipIcon.Warning);}
     }
     void Fallback(){
         deadline.Stop();
         var g=Current();
         if(pending==null || g.focus!=target.focus){pending=null;return;}
         var r=Native(g);
-        if(!Valid(r) && chat)r=FixedPoint(g.active!=Z?g.active:g.focus);
+
         if(!Valid(r) && lastWindow==g.focus && age.IsRunning && age.ElapsedMilliseconds<650 &&
             (edit.IsEmpty || edit.Contains(lastCaret.Location)))r=lastCaret;
+        if(!Valid(r) && chat)r=FixedPoint(g.active!=Z?g.active:g.focus);
         if(!Valid(r)){
             NativeRect bounds;
             var area=edit;
@@ -261,8 +299,8 @@ class Hint : Form {
         if(dc!=Z){SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);dc=Z;}
     }
     static Point Place(Rectangle r,Rectangle area,Size s){
-        int x=r.Right,y=r.Top+(r.Height-s.Height)/2;
-        if(x+s.Width>area.Right)x=r.Left-s.Width;
+        int x=r.Left+(r.Width-s.Width)/2,y=r.Bottom;
+        if(y+s.Height>area.Bottom)y=r.Top-s.Height;
         return new Point(Math.Max(area.Left,Math.Min(area.Right-s.Width,x)),Math.Max(area.Top,Math.Min(area.Bottom-s.Height,y)));
     }
     void Popup(string label,Rectangle r){
@@ -273,7 +311,8 @@ class Hint : Form {
         using(var b=DrawBadge(label,scale)){
             size=b.Size;bitmap=b.GetHbitmap(Color.FromArgb(0));
         }
-        position=Place(r,Screen.FromPoint(r.Location).WorkingArea,size);
+        var area=Screen.FromPoint(r.Location).WorkingArea;
+        position=Place(r,area,size);
         dc=CreateCompatibleDC(Z);old=SelectObject(dc,bitmap);
         elapsed.Restart();Frame();
         SetWindowPos(Handle,(IntPtr)(-1),0,0,0,0,19);
@@ -305,7 +344,7 @@ class Hint : Form {
     }
     void Notify(string label,Gui info){
         ++ticket;target=info;pending=label;edit=Rectangle.Empty;
-        chat=Weixin(info.focus);deadline.Stop();deadline.Interval=chat?175:450;deadline.Start();
+        chat=Weixin(info.focus);deadline.Stop();deadline.Interval=chat?220:450;deadline.Start();
         Locate();
     }
     void Locate(){
@@ -322,7 +361,7 @@ class Hint : Form {
                 BeginInvoke((Action)delegate{
                     if(token!=ticket || pending==null || Current().focus!=info.focus)return;
                     if(!field.IsEmpty)edit=field;
-                    if(chat && !Valid(found)){Fallback();return;}
+
                     if(Valid(found)){Remember(info,found);Popup(pending,found);}
                 });
             }catch(InvalidOperationException){}finally{Interlocked.Exchange(ref busy,0);}
@@ -500,6 +539,12 @@ class Hint : Form {
             try{Registry.SetValue(settings,"ClickHint",enabled?1:0);}
             catch(Exception){MessageBox.Show("本次设置已生效，但无法保存到下次启动。","光标提示");}
         };
+        LoadStart();
+        calibrate.Tick+=delegate{SaveStart();};
+        menu.Items.Add("校准微信输入起点（5 秒后取点）",null,delegate{
+            calibrate.Stop();calibrate.Start();
+            tray.ShowBalloonTip(4500,"校准微信输入起点","请将鼠标停在微信输入框第一行光标的中点，5 秒后自动保存。",ToolTipIcon.Info);
+        });
         var startup=menu.Items.Add("登录时启动") as ToolStripMenuItem;
         startup.Checked=Startup();
         startup.Click+=delegate{
@@ -513,7 +558,7 @@ class Hint : Form {
         };
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出",null,delegate{Application.ExitThread();});
-        using(tray=new NotifyIcon{Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath),Text="光标提示 1.3.1 · 右键打开菜单",ContextMenuStrip=menu,Visible=true}){
+        using(tray=new NotifyIcon{Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath),Text="光标提示 1.3.3 · 右键打开菜单",ContextMenuStrip=menu,Visible=true}){
             tray.DoubleClick+=delegate{Notify("中",Current());};
             caps=Caps();Sample();poll.Start();Application.Run();
             Listen(false);poll.Stop();deadline.Stop();Clear();tray.Visible=false;
